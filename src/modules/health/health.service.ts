@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, ServiceUnavailableException } from '@nestjs/common';
 import { PrismaService } from '../../prisma.service.js';
 
 @Injectable()
@@ -18,12 +18,12 @@ export class HealthService {
         responseTime: `${Date.now() - startedAt}ms`,
       };
     } catch {
-      return {
+      throw new ServiceUnavailableException({
         status: 'error',
         database: 'down',
         timestamp: new Date().toISOString(),
         responseTime: `${Date.now() - startedAt}ms`,
-      };
+      });
     }
   }
 }

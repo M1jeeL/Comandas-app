@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: mesapro-api
+    runtime: node
+    plan: free
+    buildCommand: npm ci --include=dev && npm run build:production
+    startCommand: npm run db:deploy && npm run start:prod
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_VERSION
+        value: "24.22.0"
+      - key: NODE_ENV
+        value: production
+      - key: API_PREFIX
+        value: api
+      - key: DATABASE_URL
+        sync: false
+      - key: FRONTEND_URL
+        sync: false
+      - key: JWT_SECRET
+        generateValue: true

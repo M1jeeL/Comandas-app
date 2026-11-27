@@ -6,6 +6,10 @@ import cookieParser from 'cookie-parser';
 
 async function bootstrap() {
   const app = await NestFactory.create(AppModule);
+  const apiPrefix = process.env.API_PREFIX;
+  if (apiPrefix) {
+    app.setGlobalPrefix(apiPrefix);
+  }
 
   app.use(cookieParser());
 

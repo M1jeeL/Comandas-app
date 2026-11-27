@@ -22,6 +22,16 @@ export class ReportsController {
     return this.reports.dailyClose(user, locationId, date);
   }
 
+  @Get('daily-sales')
+  @Roles(Role.OWNER, Role.ADMIN, Role.MANAGER)
+  dailySales(
+    @CurrentUser() user: JwtUser,
+    @Query('locationId') locationId: string,
+    @Query('date') date: string,
+  ) {
+    return this.reports.dailySales(user, locationId, date);
+  }
+
   @Get('product-ranking')
   @Roles(Role.OWNER, Role.ADMIN, Role.MANAGER)
   productRanking(

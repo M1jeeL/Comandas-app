@@ -4,52 +4,9 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { Prisma } from '../../generated/prisma/client.js';
+import { localDayBounds } from '../../common/date/local-day.js';
 import { PrismaService } from '../../prisma.service.js';
 import type { JwtUser } from '../../common/interfaces/jwt-user.interface.js';
-
-function zonedMidnight(date: string, timeZone: string): Date {
-  const [year, month, day] = date.split('-').map(Number);
-  let timestamp = Date.UTC(year, month - 1, day);
-  const formatter = new Intl.DateTimeFormat('en-CA', {
-    timeZone,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hourCycle: 'h23',
-  });
-
-  for (let iteration = 0; iteration < 3; iteration += 1) {
-    const parts = Object.fromEntries(
-      formatter
-        .formatToParts(new Date(timestamp))
-        .map(({ type, value }) => [type, value]),
-    );
-    const representedAsUtc = Date.UTC(
-      Number(parts.year),
-      Number(parts.month) - 1,
-      Number(parts.day),
-      Number(parts.hour),
-      Number(parts.minute),
-      Number(parts.second),
-    );
-    const adjusted =
-      timestamp + Date.UTC(year, month - 1, day) - representedAsUtc;
-    if (adjusted === timestamp) break;
-    timestamp = adjusted;
-  }
-
-  return new Date(timestamp);
-}
-
-function nextDate(date: string): string {
-  const [year, month, day] = date.split('-').map(Number);
-  return new Date(Date.UTC(year, month - 1, day + 1))
-    .toISOString()
-    .slice(0, 10);
-}
 
 function sumDecimal(values: Array<Prisma.Decimal | null | undefined>) {
   return values.reduce<Prisma.Decimal>(
@@ -62,7 +19,12 @@ function sumDecimal(values: Array<Prisma.Decimal | null | undefined>) {
 export class ReportsService {
   constructor(private readonly prisma: PrismaService) {}
 
-  async dailyClose(user: JwtUser, locationId: string, date: string) {
+  async dailyClose(
+    user: JwtUser,
+    locationId: string,
+    date: string,
+    db: Prisma.TransactionClient = this.prisma,
+  ) {
     if (!locationId) throw new BadRequestException('locationId es obligatorio');
     if (!date) throw new BadRequestException('date es obligatorio');
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
@@ -76,7 +38,7 @@ export class ReportsService {
       throw new BadRequestException('La fecha indicada no es válida');
     }
 
-    const location = await this.prisma.location.findFirst({
+    const location = await db.location.findFirst({
       where: { id: locationId, businessId: user.businessId },
       select: { id: true, name: true, timezone: true, currency: true },
     });
@@ -85,8 +47,7 @@ export class ReportsService {
     let from: Date;
     let to: Date;
     try {
-      from = zonedMidnight(date, location.timezone);
-      to = zonedMidnight(nextDate(date), location.timezone);
+      ({ gte: from, lt: to } = localDayBounds(date, location.timezone));
     } catch {
       throw new BadRequestException(
         'La zona horaria de la sucursal no es válida',
@@ -102,7 +63,7 @@ export class ReportsService {
       reversedPayments,
       cashSessions,
     ] = await Promise.all([
-      this.prisma.bill.aggregate({
+      db.bill.aggregate({
         where: { locationId, createdAt: period, status: { not: 'VOID' } },
         _count: { _all: true },
         _sum: {
@@ -112,18 +73,18 @@ export class ReportsService {
           total: true,
         },
       }),
-      this.prisma.bill.groupBy({
+      db.bill.groupBy({
         by: ['status'],
         where: { locationId, createdAt: period },
         _count: { _all: true },
       }),
-      this.prisma.payment.groupBy({
+      db.payment.groupBy({
         by: ['method', 'status'],
         where: { bill: { locationId }, createdAt: period },
         _sum: { amount: true },
         _count: { _all: true },
       }),
-      this.prisma.payment.groupBy({
+      db.payment.groupBy({
         by: ['method'],
         where: {
           bill: { locationId },
@@ -133,13 +94,13 @@ export class ReportsService {
         _sum: { amount: true },
         _count: { _all: true },
       }),
-      this.prisma.payment.groupBy({
+      db.payment.groupBy({
         by: ['method'],
         where: { bill: { locationId }, status: 'REVERSED', reversedAt: period },
         _sum: { amount: true },
         _count: { _all: true },
       }),
-      this.prisma.cashSession.findMany({
+      db.cashSession.findMany({
         where: { locationId, status: 'CLOSED', closedAt: period },
         select: {
           id: true,
@@ -219,6 +180,77 @@ export class ReportsService {
     };
   }
 
+  async dailySales(user: JwtUser, locationId: string, date: string) {
+    return this.prisma.$transaction(
+      async (db) => {
+        const report = await this.dailyClose(user, locationId, date, db);
+        const bills = await db.bill.findMany({
+          where: {
+            locationId,
+            status: { not: 'VOID' },
+            createdAt: {
+              gte: new Date(report.period.from),
+              lt: new Date(report.period.to),
+            },
+          },
+          select: {
+            id: true,
+            createdAt: true,
+            status: true,
+            total: true,
+            orders: { select: { order: { select: { id: true, type: true } } } },
+            payments: {
+              where: { status: 'CONFIRMED' },
+              select: { method: true, amount: true },
+            },
+          },
+          orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+        });
+        const sales = bills.map((bill) => {
+          const paidByMethod = {
+            CASH: new Prisma.Decimal(0),
+            CARD: new Prisma.Decimal(0),
+            TRANSFER: new Prisma.Decimal(0),
+          };
+          for (const { method, amount } of bill.payments) {
+            paidByMethod[method] = paidByMethod[method].add(amount);
+          }
+          const paid = sumDecimal(Object.values(paidByMethod));
+          return {
+            id: bill.id,
+            createdAt: bill.createdAt,
+            status: bill.status,
+            orderIds: bill.orders.map(({ order }) => order.id).sort(),
+            orderTypes: [
+              ...new Set(bill.orders.map(({ order }) => order.type)),
+            ].sort(),
+            total: bill.total,
+            paidByMethod,
+            paid,
+            balance: Prisma.Decimal.max(0, bill.total.sub(paid)),
+          };
+        });
+
+        const { timeZone, location, bills: totals, payments } = report;
+        return {
+          date,
+          timeZone,
+          location,
+          totals,
+          payments: {
+            confirmedByMethod: payments.confirmedByMethod,
+            reversedByMethod: payments.reversedByMethod,
+            confirmedTotal: payments.confirmedTotal,
+            reversedTotal: payments.reversedTotal,
+            netConfirmedTotal: payments.netConfirmedTotal,
+          },
+          sales,
+        };
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
+    );
+  }
+
   async productRanking(user: JwtUser, locationId: string, date: string) {
     if (!locationId) throw new BadRequestException('locationId es obligatorio');
     if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
@@ -239,8 +271,7 @@ export class ReportsService {
     let from: Date;
     let to: Date;
     try {
-      from = zonedMidnight(date, location.timezone);
-      to = zonedMidnight(nextDate(date), location.timezone);
+      ({ gte: from, lt: to } = localDayBounds(date, location.timezone));
     } catch {
       throw new BadRequestException(
         'La zona horaria de la sucursal no es válida',

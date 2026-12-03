@@ -20,6 +20,12 @@ const normalize = (text: string) =>
     .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase()
     .trim();
+const asksForRemainingDelivery = (query: string) =>
+  /\bque (?:me )?faltan?\s*[?!.]*$/.test(query) ||
+  /\b(?:que (?:me )?faltan? (?:para (?:completar|terminar|cerrar|(?:este|ese) pedido)|(?:por )?entregar)|que quedan? (?:por )?entregar)\b/.test(query) ||
+  (/\b(?:falta(?:n)?|pendiente(?:s)?|queda(?:n)?)\b/.test(query) &&
+    /\b(?:producto(?:s)?|item(?:s)?)\b/.test(query) &&
+    /\b(?:entrega|entregar|por entregar)\b/.test(query));
 const money = (value: number) =>
   new Intl.NumberFormat('es-CL', {
     style: 'currency',
@@ -197,7 +203,9 @@ export class AssistantService {
           ).values(),
         ].slice(0, 12);
         const reply = this.reply(
-          response.text,
+          selected && asksForRemainingDelivery(normalize(dto.message))
+            ? selected.reply.text
+            : response.text,
           actions,
           dataResults.length ? 'live' : 'manual',
           selected?.reply.orderId,
@@ -237,6 +245,7 @@ export class AssistantService {
     const help = /\b(como|ayuda|pasos|explica|guia)\b/.test(query);
     const contextual = /\b(este|ese|actual|seleccionado)\b/.test(query);
     const print = /imprim|impres|ticket|vale|comanda/.test(query);
+    const deliveryOnly = asksForRemainingDelivery(query);
     const takeaway = /para llevar|venta en caja/.test(query);
 
     // Financial operations are never executed through this read-only endpoint.
@@ -319,7 +328,7 @@ export class AssistantService {
       !code &&
       (contextual ||
         (!explicitSearch &&
-          /pago|saldo|falta|estado|imprim|ticket|vale|comanda/.test(query)) ||
+          (deliveryOnly || /pago|saldo|falta|estado|imprim|ticket|vale|comanda/.test(query))) ||
         (print && !/\b(busca|buscar|busco|encuentra|cliente)\b/.test(query))) &&
       dto.orderId
     ) {
@@ -333,7 +342,7 @@ export class AssistantService {
           [],
           'live',
         );
-      return this.describe(order, user, print);
+      return this.describe(order, user, print, deliveryOnly);
     }
     if (
       /pendiente|por entregar|mis pedidos/.test(query) &&
@@ -377,7 +386,7 @@ export class AssistantService {
           select: orderSelect,
         });
         return order
-          ? this.describe(order, user, print)
+          ? this.describe(order, user, print, deliveryOnly)
           : this.reply(
               'No encuentro ese pedido entre los que puedes consultar en esta sucursal.',
               [],
@@ -426,7 +435,8 @@ export class AssistantService {
           [],
           'live',
         );
-      if (orders.length === 1) return this.describe(orders[0], user, print);
+      if (orders.length === 1)
+        return this.describe(orders[0], user, print, deliveryOnly);
       return this.reply(
         `Encontré varios pedidos${orders.length > 10 ? '; muestro los 10 más recientes' : ''}. Selecciona uno para revisar su estado:\n${orders
           .slice(0, 10)
@@ -502,6 +512,7 @@ export class AssistantService {
       location: { businessId: user.businessId },
       ...(user.role === Role.WAITER ? { waiterId: user.userId } : {}),
     };
+    const deliveryOnly = asksForRemainingDelivery(normalize(dto.message));
     if (name === 'get_order') {
       if (Object.keys(args).some((key) => key !== 'orderId'))
         throw new Error('Tool arguments');
@@ -522,7 +533,7 @@ export class AssistantService {
       return {
         kind: 'orders',
         reply: order
-          ? this.describe(order, user, true)
+          ? this.describe(order, user, !deliveryOnly, deliveryOnly)
           : this.reply(
               'No encuentro ese pedido entre los que puedes consultar en esta sucursal.',
               [],
@@ -591,11 +602,11 @@ export class AssistantService {
       customerName: order.customerName,
       type: order.type,
       status: order.status,
-      diagnosis: this.describe(order, user, false).text,
+      diagnosis: this.describe(order, user, false, deliveryOnly).text,
     }));
     const reply =
       shown.length === 1
-        ? this.describe(shown[0], user, false)
+        ? this.describe(shown[0], user, false, deliveryOnly)
         : this.reply(
             `Encontré ${orders.length > 10 ? 'más de diez' : orders.length} pedidos. Muestro ${shown.length}:\n${shown.map((order) => `• #${order.id.slice(-6).toUpperCase()} · ${order.customerName ?? order.tableSession?.table.name ?? 'Para llevar'} · ${statusLabel[order.status]}`).join('\n')}`,
             shown.map((order) => ({
@@ -611,8 +622,19 @@ export class AssistantService {
     };
   }
 
-  private describe(order: AssistantOrder, user: JwtUser, print: boolean) {
+  private describe(
+    order: AssistantOrder,
+    user: JwtUser,
+    print: boolean,
+    deliveryOnly = false,
+  ) {
     const code = order.id.slice(-6).toUpperCase();
+    const pendingDelivery =
+      order.status === 'CLOSED' || order.status === 'CANCELLED'
+        ? []
+        : order.items.filter(
+            (item) => item.status !== 'DELIVERED' && item.status !== 'CANCELLED',
+          );
     const bill = order.billOrders
       .map((link) => link.bill)
       .find((bill) => bill.status !== 'VOID');
@@ -667,13 +689,9 @@ export class AssistantService {
       next = paid
         ? 'El pedido está pagado. Falta imprimir cocina y el vale del cliente. Usa Imprimir tickets para cocina y cliente; no vuelvas a cobrar.'
         : 'Falta imprimir los productos nuevos para enviarlos a cocina.';
-    else if (
-      order.items.some(
-        (item) => !['DELIVERED', 'CANCELLED'].includes(item.status),
-      )
-    )
+    else if (pendingDelivery.length)
       next =
-        'Falta entregar los productos al cliente y marcarlos como entregados. El estado impreso no confirma que cocina haya terminado.';
+        'Entrega los productos pendientes al cliente y márcalos como entregados. El estado impreso no confirma que cocina haya terminado.';
     else if (!paid) {
       next = 'Los productos están entregados. Falta generar o pagar la cuenta.';
       actions.push({ label: 'Ir al cobro', href: `${base}&focus=billing` });
@@ -691,15 +709,17 @@ export class AssistantService {
         next +=
           ' En la sección Cuenta y pago, pulsa Imprimir tickets para cocina y cliente. Se abre el diálogo del navegador; permite las ventanas emergentes si está bloqueado.';
     }
+    const shownItems = deliveryOnly ? pendingDelivery : order.items.slice(0, 15);
+    const shownList = shownItems
+      .map((item) => `• ${Number(item.quantity)} × ${item.productNameSnapshot}`)
+      .join('\n');
+    const productDetail = deliveryOnly
+      ? pendingDelivery.length
+        ? `Productos pendientes por entregar:\n${shownList}`
+        : 'No quedan productos por entregar.'
+      : shownList;
     return this.reply(
-      `Pedido #${code} · ${order.type === 'TAKEAWAY' ? 'Para llevar' : 'En mesa'}${order.customerName ? ` · ${order.customerName}` : ''}\nEstado: ${statusLabel[order.status] ?? order.status}.\n${order.items
-        .slice(0, 15)
-        .map(
-          (item) => `• ${Number(item.quantity)} × ${item.productNameSnapshot}`,
-        )
-        .join(
-          '\n',
-        )}${order.items.length > 15 ? '\nConsulta el pedido para ver el resto de productos.' : ''}\n${paid ? 'Pago completo confirmado.' : `Saldo ${bill ? 'de la cuenta' : 'estimado, sin cuenta generada'}: ${money(remaining)}.`}\n\n${next}`,
+      `Pedido #${code} · ${order.type === 'TAKEAWAY' ? 'Para llevar' : 'En mesa'}${order.customerName ? ` · ${order.customerName}` : ''}\nEstado: ${statusLabel[order.status] ?? order.status}.\n${productDetail}${!deliveryOnly && order.items.length > 15 ? '\nConsulta el pedido para ver el resto de productos.' : ''}\n${paid ? 'Pago completo confirmado.' : `Saldo ${bill ? 'de la cuenta' : 'estimado, sin cuenta generada'}: ${money(remaining)}.`}\n\n${next}`,
       actions,
       'live',
       order.id,

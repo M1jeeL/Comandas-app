@@ -68,6 +68,25 @@ test('no confunde pago parcial con pago completo', async () => {
   assert.match(reply.text, /pago completo/);
   assert.ok(!reply.actions.some(action => /reimprimir/.test(action.label)));
 });
+test('al preguntar qué falta, muestra solo cantidades pendientes de entregar', async () => {
+  const f = fixture();
+  f.order.status = 'SENT';
+  f.order.items = [
+    {...f.order.items[0], productNameSnapshot: 'Hamburguesa', status: 'DELIVERED'},
+    {...f.order.items[0], productNameSnapshot: 'Papas', quantity: 3, status: 'SENT'},
+    {...f.order.items[0], productNameSnapshot: 'Bebida', status: 'CANCELLED'},
+  ];
+  f.order.billOrders = [{bill: {status: 'PAID', total: 7000, payments: [{amount: 7000}]}}];
+  const question = dto('¿Qué falta para completar este pedido?', {orderId: ids.order});
+  const reply = await f.service.answer(user, question);
+  assert.match(reply.text, /Productos pendientes por entregar:\n• 3 × Papas/);
+  assert.doesNotMatch(reply.text, /Hamburguesa|Bebida/);
+
+  f.order.items[1].status = 'DELIVERED';
+  const completed = await f.service.answer(user, question);
+  assert.match(completed.text, /No quedan productos por entregar/);
+  assert.doesNotMatch(completed.text, /Hamburguesa|Papas|Bebida/);
+});
 test('pedido pagado ofrece reimpresión sin volver a cobrar', async () => {
   const f = fixture();
   f.order.billOrders = [{bill: {status: 'PAID', total: 7000, payments: [{amount: 7000}]}}];

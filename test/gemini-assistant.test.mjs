@@ -398,3 +398,21 @@ test('los botones provienen de herramientas, no del texto del modelo', async () 
     result.actions.every((action) => action.href.startsWith('/pedidos?order=')),
   );
 });
+
+test('la respuesta sobre lo que falta usa la entrega actual aunque Gemini repita un producto entregado', async () => {
+  const f = fixture({
+    respond: async (_user, _dto, _tz, execute) => ({
+      text: 'Falta entregar Café y Pan.',
+      results: [await execute('get_order', {})],
+    }),
+  });
+  f.order.status = 'SENT';
+  f.order.items[0].status = 'DELIVERED';
+  f.order.items.push({...f.order.items[0], productNameSnapshot: 'Pan', status: 'SENT'});
+  const result = await f.service.answer(user, {
+    ...dto, message: '¿Qué productos faltan por entregar?',
+  });
+  assert.equal(result.source, 'live');
+  assert.match(result.text, /• 2 × Pan/);
+  assert.doesNotMatch(result.text, /Café/);
+});
